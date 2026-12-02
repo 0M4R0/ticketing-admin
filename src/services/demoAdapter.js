@@ -68,7 +68,7 @@ const demoOrders = [
   },
 ];
 
-const demoEventTypes = [
+let demoEventTypes = [
   { id: "demo-type-music", name: "Music", description: "Live music" },
   { id: "demo-type-food", name: "Food & drink", description: "Food events" },
   { id: "demo-type-theatre", name: "Theatre", description: "Stage performances" },
@@ -176,7 +176,29 @@ export const demoAdapter = {
   },
   async listEventTypes() {
     await wait();
-    return clone(demoEventTypes);
+    return clone([...demoEventTypes].sort((a, b) => a.name.localeCompare(b.name)));
+  },
+  async getEventType(id) {
+    await wait();
+    const eventType = demoEventTypes.find((candidate) => candidate.id === id);
+    if (!eventType) throw new Error("Demo event type not found.");
+    return clone(eventType);
+  },
+  async createEventType(input) {
+    await wait();
+    if (demoEventTypes.some((candidate) => candidate.name.toLocaleLowerCase() === input.name.toLocaleLowerCase())) {
+      throw new Error("An event type with this name already exists.");
+    }
+    const now = new Date().toISOString();
+    const eventType = {
+      id: `demo-type-${crypto.randomUUID()}`,
+      name: input.name.trim(),
+      description: input.description?.trim() || null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    demoEventTypes = [...demoEventTypes, eventType];
+    return clone(eventType);
   },
   async listPlaces() {
     await wait();

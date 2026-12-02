@@ -2,10 +2,11 @@ const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "/api/v1").replace(/\
 let refreshInFlight;
 
 export class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, issues = []) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.issues = Array.isArray(issues) ? issues : [];
   }
 }
 
@@ -50,7 +51,7 @@ export async function apiRequest(path, options = {}) {
   }
   const result = await readResponse(response);
   if (!response.ok) {
-    throw new ApiError(result?.error || `Request failed (${response.status})`, response.status);
+    throw new ApiError(result?.error || `Request failed (${response.status})`, response.status, result?.issues);
   }
   return result;
 }
@@ -65,6 +66,14 @@ export function formatApiError(error) {
   }
   if (error instanceof ApiError && error.status === 403) {
     return error.message || "This action is not allowed for this account.";
+  }
+  if (error instanceof ApiError && error.issues.length) {
+    const details = error.issues
+      .slice(0, 5)
+      .map(({ path, message }) => `${String(path || "Request").replace(/^body\./, "").replace(/^body$/, "Request body")}: ${message}`)
+      .join("; ");
+    const more = error.issues.length > 5 ? `; and ${error.issues.length - 5} more` : "";
+    return `${error.message}: ${details}${more}`;
   }
   return error instanceof Error ? error.message : "Something went wrong.";
 }

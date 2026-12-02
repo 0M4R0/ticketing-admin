@@ -5,6 +5,7 @@ import { formatDate, formatMoney, toIsoDateTime } from "../utils/format.js";
 
 const emptyEvent = { title: "", description: "", imageUrl: "", startDate: "", finishDate: "", capacity: "", placeId: "", eventTypeId: "" };
 const emptyPlace = { name: "", address: "", city: "", capacity: "" };
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function EventStatus({ status }) {
   return <span className={`tag status-${String(status || "unknown").toLowerCase()}`}>{status || "unknown"}</span>;
@@ -23,8 +24,15 @@ export default function EventsPanel({ demo, request }) {
   const [statusFilter, setStatusFilter] = useState("all");
   const [eventForm, setEventForm] = useState(emptyEvent);
   const [placeForm, setPlaceForm] = useState(emptyPlace);
-  const [showPlaceForm, setShowPlaceForm] = useState(false);
+  const [createNewVenue, setCreateNewVenue] = useState(!demo);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
+  const [showTypeDialog, setShowTypeDialog] = useState(false);
+  const [typeForm, setTypeForm] = useState({ name: "", description: "" });
+  const [typeMessage, setTypeMessage] = useState(null);
+  const [typeBusy, setTypeBusy] = useState(false);
+  const [typeDetailId, setTypeDetailId] = useState("");
+  const [typeDetails, setTypeDetails] = useState(null);
+  const [detailBusy, setDetailBusy] = useState(false);
   const [selectedSeatPlace, setSelectedSeatPlace] = useState("");
   const [seatLines, setSeatLines] = useState("");
   const [busy, setBusy] = useState("");
@@ -68,15 +76,16 @@ export default function EventsPanel({ demo, request }) {
   }, [demo, request, reloadKey]);
 
   useEffect(() => {
-    if (!showCreateDialog && !tierEvent) return undefined;
+    if (!showCreateDialog && !showTypeDialog && !tierEvent) return undefined;
     const closeOnEscape = (event) => {
       if (event.key !== "Escape") return;
       if (showCreateDialog) setShowCreateDialog(false);
+      else if (showTypeDialog) setShowTypeDialog(false);
       else setTierEvent(null);
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [showCreateDialog, tierEvent]);
+  }, [showCreateDialog, showTypeDialog, tierEvent]);
 
   const filteredEvents = useMemo(() => events.filter((event) => {
     const query = search.trim().toLowerCase();
@@ -86,6 +95,59 @@ export default function EventsPanel({ demo, request }) {
   }), [events, search, statusFilter]);
 
   function updateEventForm(name, value) { setEventForm((current) => ({ ...current, [name]: value })); }
+  function updatePlaceForm(name, value) {
+    setPlaceForm((current) => ({ ...current, [name]: value }));
+    setEventForm((current) => ({ ...current, placeId: "" }));
+  }
+
+  async function createEventType(event) {
+    event.preventDefault();
+    const name = typeForm.name.trim();
+    const description = typeForm.description.trim();
+    if (!name) { setTypeMessage({ type: "error", text: "Enter an event type name." }); return; }
+    if (name.length > 100) { setTypeMessage({ type: "error", text: "The event type name must be 100 characters or fewer." }); return; }
+    if (description.length > 2000) { setTypeMessage({ type: "error", text: "The description must be 2,000 characters or fewer." }); return; }
+
+    setTypeBusy(true);
+    setTypeMessage(null);
+    try {
+      const input = { name, description: description || null };
+      const created = demo
+        ? await demoAdapter.createEventType(input)
+        : (await request("/event-types", { method: "POST", body: input })).eventType;
+      setEventTypes((current) => [...current.filter((item) => item.id !== created.id), created].sort((a, b) => a.name.localeCompare(b.name)));
+      setTypeError("");
+      setEventForm((current) => ({ ...current, eventTypeId: created.id }));
+      setTypeForm({ name: "", description: "" });
+      setTypeMessage({ type: "success", text: `Event type “${created.name}” created and selected for the event form.` });
+    } catch (error) {
+      setTypeMessage({ type: "error", text: formatApiError(error) });
+    } finally {
+      setTypeBusy(false);
+    }
+  }
+
+  async function showEventTypeDetails(type) {
+    if (typeDetailId === type.id) {
+      setTypeDetailId("");
+      setTypeDetails(null);
+      return;
+    }
+    setTypeDetailId(type.id);
+    setTypeDetails(null);
+    setTypeMessage(null);
+    setDetailBusy(true);
+    try {
+      const result = demo
+        ? await demoAdapter.getEventType(type.id)
+        : (await request(`/event-types/${encodeURIComponent(type.id)}`)).eventType;
+      setTypeDetails(result);
+    } catch (error) {
+      setTypeMessage({ type: "error", text: formatApiError(error) });
+    } finally {
+      setDetailBusy(false);
+    }
+  }
 
   const loadSeats = useCallback(async (placeId) => {
     if (!placeId) return [];
@@ -99,8 +161,12 @@ export default function EventsPanel({ demo, request }) {
   }, [demo, seatsByPlace]);
 
   async function createPlace(event) {
-    event.preventDefault();
+    event?.preventDefault?.();
     const capacity = placeForm.capacity === "" ? undefined : Number(placeForm.capacity);
+    if (!placeForm.name.trim()) {
+      setMessage({ type: "error", text: "Enter a venue name before creating it." });
+      return;
+    }
     if (capacity !== undefined && (!Number.isInteger(capacity) || capacity < 1)) {
       setMessage({ type: "error", text: "Venue capacity must be a whole number greater than zero." });
       return;
@@ -113,6 +179,7 @@ export default function EventsPanel({ demo, request }) {
       setEventForm((current) => ({ ...current, placeId: result.id }));
       setSelectedSeatPlace(result.id);
       setPlaceForm(emptyPlace);
+      setCreateNewVenue(false);
       setMessage({ type: "success", text: `Venue “${result.name}” created and selected.` });
     } catch (error) { setMessage({ type: "error", text: formatApiError(error) }); }
     finally { setBusy(""); }
@@ -141,19 +208,64 @@ export default function EventsPanel({ demo, request }) {
   async function createEvent(event) {
     event.preventDefault();
     setMessage(null);
-    const placeId = eventForm.placeId.trim();
+    let placeId = eventForm.placeId.trim();
     const eventTypeId = eventForm.eventTypeId.trim();
-    if (!placeId) { setMessage({ type: "error", text: "Select a venue or enter an existing venue UUID." }); return; }
+    const title = eventForm.title.trim();
+    if (!title) { setMessage({ type: "error", text: "Enter an event title." }); return; }
+    if (title.length > 200) { setMessage({ type: "error", text: "The event title must be 200 characters or fewer." }); return; }
     if (!eventTypeId) { setMessage({ type: "error", text: "Select an event type or enter an event type UUID." }); return; }
-    if (Date.parse(eventForm.finishDate) < Date.parse(eventForm.startDate)) { setMessage({ type: "error", text: "The end date must be the same as or later than the start date." }); return; }
+    if (!demo && !UUID_PATTERN.test(eventTypeId)) { setMessage({ type: "error", text: "The event type ID must be a valid UUID. Reload the event types and select one from the list." }); return; }
+    const startTimestamp = Date.parse(eventForm.startDate);
+    const finishTimestamp = Date.parse(eventForm.finishDate);
+    if (!Number.isFinite(startTimestamp) || !Number.isFinite(finishTimestamp)) { setMessage({ type: "error", text: "Enter a valid start date and end date." }); return; }
+    if (finishTimestamp < startTimestamp) { setMessage({ type: "error", text: "The end date must be the same as or later than the start date." }); return; }
     const capacity = eventForm.capacity === "" ? undefined : Number(eventForm.capacity);
     if (capacity !== undefined && (!Number.isInteger(capacity) || capacity < 1)) { setMessage({ type: "error", text: "Event capacity must be a whole number greater than zero." }); return; }
     let imageUrl = eventForm.imageUrl.trim();
+    if (imageUrl.length > 2000) { setMessage({ type: "error", text: "The image URL must be 2,000 characters or fewer." }); return; }
     if (imageUrl) { try { new URL(imageUrl); } catch { setMessage({ type: "error", text: "Enter a complete image URL, including https://." }); return; } }
     setBusy("event");
     try {
+      if (createNewVenue && !placeId) {
+        if (!placeForm.name.trim()) {
+          setMessage({ type: "error", text: "Enter a venue name, or switch to an existing venue." });
+          setBusy("");
+          return;
+        }
+        const venueCapacity = placeForm.capacity === "" ? undefined : Number(placeForm.capacity);
+        if (venueCapacity !== undefined && (!Number.isInteger(venueCapacity) || venueCapacity < 1)) {
+          setMessage({ type: "error", text: "Venue capacity must be a whole number greater than zero." });
+          setBusy("");
+          return;
+        }
+        const placeInput = {
+          name: placeForm.name.trim(),
+          address: placeForm.address.trim() || null,
+          city: placeForm.city.trim() || null,
+          ...(venueCapacity === undefined ? {} : { capacity: venueCapacity }),
+        };
+        const createdPlace = demo
+          ? await demoAdapter.createPlace(placeInput)
+          : (await request("/places", { method: "POST", body: placeInput })).place;
+        placeId = createdPlace.id;
+        setPlaces((current) => [createdPlace, ...current.filter((place) => place.id !== createdPlace.id)]);
+        setEventForm((current) => ({ ...current, placeId }));
+        setSelectedSeatPlace(placeId);
+        setPlaceForm(emptyPlace);
+        setCreateNewVenue(false);
+      }
+      if (!placeId) {
+        setMessage({ type: "error", text: "Select a venue, create one, or enter an existing venue UUID." });
+        setBusy("");
+        return;
+      }
+      if (!demo && !UUID_PATTERN.test(placeId)) {
+        setMessage({ type: "error", text: "The existing venue ID must be a valid UUID." });
+        setBusy("");
+        return;
+      }
       const body = {
-        title: eventForm.title.trim(),
+        title,
         description: eventForm.description.trim() || null,
         imageUrl: imageUrl || null,
         startDate: toIsoDateTime(eventForm.startDate),
@@ -218,7 +330,7 @@ export default function EventsPanel({ demo, request }) {
     <>
       <section className="section-intro events-intro">
         <div><h2>Event catalog</h2><p className="muted">Browse published events and drafts created in this session.</p></div>
-        <div className="section-actions"><span className={`tag ${demo ? "demo-tag" : "live-tag"}`}>{demo ? "DEMO CATALOG" : "LIVE API"}</span><button className="button primary" type="button" onClick={() => { setShowCreateDialog(true); setMessage(null); }}>Create event</button></div>
+        <div className="section-actions"><span className={`tag ${demo ? "demo-tag" : "live-tag"}`}>{demo ? "DEMO CATALOG" : "LIVE API"}</span><button className="button secondary" type="button" onClick={() => { setTypeMessage(null); setShowTypeDialog(true); }}>Event types</button><button className="button primary" type="button" onClick={() => { setShowCreateDialog(true); setMessage(null); }}>Create event</button></div>
       </section>
       {!demo && <div className="notice info"><span><strong>Live API limits:</strong> only published events can be listed. Drafts created here stay visible for this session. The API can publish drafts, but it has no cancellation or general status-update route, and no places or seats list.</span></div>}
       {message && !showCreateDialog && <div className={`notice ${message.type}`} role={message.type === "error" ? "alert" : "status"}><span>{message.text}</span><button className="notice-close" onClick={() => setMessage(null)} aria-label="Dismiss message">×</button></div>}
@@ -242,6 +354,25 @@ export default function EventsPanel({ demo, request }) {
         saveEdit={saveEdit}
       />
 
+      {showTypeDialog && <div className="dialog-backdrop">
+        <section className="confirm-dialog event-type-dialog" role="dialog" aria-modal="true" aria-labelledby="event-types-title">
+          <div className="dialog-header"><div><p className="eyebrow">EVENT CATALOG</p><h2 id="event-types-title">Event types</h2><p className="muted">Add categories such as concerts, festivals, or theatre.</p></div><button className="icon-button" type="button" onClick={() => setShowTypeDialog(false)} aria-label="Close event types">×</button></div>
+          {typeMessage && <div className={`notice ${typeMessage.type}`} role={typeMessage.type === "error" ? "alert" : "status"}><span>{typeMessage.text}</span><button className="notice-close" type="button" onClick={() => setTypeMessage(null)} aria-label="Dismiss message">×</button></div>}
+          <form className="event-type-form" onSubmit={createEventType}>
+            <label>Name<input autoFocus required maxLength="100" value={typeForm.name} onChange={(event) => setTypeForm((current) => ({ ...current, name: event.target.value }))} placeholder="e.g. Concert" /></label>
+            <label>Description <span className="muted">(optional)</span><textarea rows="2" maxLength="2000" value={typeForm.description} onChange={(event) => setTypeForm((current) => ({ ...current, description: event.target.value }))} placeholder="A short description" /></label>
+            <button className="button primary" type="submit" disabled={typeBusy}>{typeBusy ? "Creating…" : "Create event type"}</button>
+          </form>
+          <section className="event-type-catalog" aria-label="Available event types">
+            <div className="panel-heading"><div><h3>Available types</h3><p className="muted">{eventTypes.length} type{eventTypes.length === 1 ? "" : "s"}</p></div></div>
+            {typeError ? <div className="panel-state error-state" role="alert">Could not load event types: {typeError}</div> : loading && eventTypes.length === 0 ? <div className="panel-state" role="status">Loading event types…</div> : eventTypes.length === 0 ? <div className="panel-state empty-state">No event types yet. Create the first one above.</div> : <ul className="event-type-list">{eventTypes.map((type) => <li key={type.id}>
+              <div className="event-type-row"><div><strong>{type.name}</strong><p>{type.description || "No description"}</p></div><button className="button small secondary" type="button" onClick={() => showEventTypeDetails(type)} disabled={detailBusy}>{detailBusy && typeDetailId === type.id ? "Loading…" : typeDetailId === type.id ? "Hide details" : "Details"}</button></div>
+              {typeDetailId === type.id && <div className="event-type-detail" aria-live="polite">{typeDetails ? <><span><strong>Name</strong>{typeDetails.name}</span><span><strong>Description</strong>{typeDetails.description || "None"}</span>{typeDetails.createdAt && <span><strong>Created</strong>{formatDate(typeDetails.createdAt)}</span>}{typeDetails.updatedAt && <span><strong>Updated</strong>{formatDate(typeDetails.updatedAt)}</span>}</> : detailBusy ? "Loading details…" : "Details unavailable."}</div>}
+            </li>)}</ul>}
+          </section>
+        </section>
+      </div>}
+
       {showCreateDialog && <div className="dialog-backdrop">
         <section className="confirm-dialog event-create-dialog" role="dialog" aria-modal="true" aria-labelledby="create-event-title">
           <div className="dialog-header"><div><p className="eyebrow">NEW EVENT · DRAFT</p><h2 id="create-event-title">Create an event</h2><p className="muted">Add the basic details now. You can add ticket tiers from the event list.</p></div><button className="icon-button" type="button" onClick={() => setShowCreateDialog(false)} aria-label="Close create event dialog">×</button></div>
@@ -253,26 +384,33 @@ export default function EventsPanel({ demo, request }) {
                 <label>Event type{eventTypes.length ? <select value={eventForm.eventTypeId} onChange={(e) => updateEventForm("eventTypeId", e.target.value)} required><option value="">Choose a type</option>{eventTypes.map((type) => <option value={type.id} key={type.id}>{type.name}</option>)}</select> : <input value={eventForm.eventTypeId} onChange={(e) => updateEventForm("eventTypeId", e.target.value)} required placeholder="Event type UUID" />}</label>
                 <label>Start date and time<input type="datetime-local" value={eventForm.startDate} onChange={(e) => updateEventForm("startDate", e.target.value)} required /></label>
                 <label>End date and time<input type="datetime-local" value={eventForm.finishDate} onChange={(e) => updateEventForm("finishDate", e.target.value)} required /></label>
-                <label>Venue{places.length ? <select value={eventForm.placeId} onChange={(e) => updateEventForm("placeId", e.target.value)}><option value="">Choose a created venue</option>{places.map((place) => <option key={place.id} value={place.id}>{place.name}{place.city ? ` · ${place.city}` : ""}</option>)}</select> : <input value={eventForm.placeId} onChange={(e) => updateEventForm("placeId", e.target.value)} placeholder="Create a venue or enter an existing ID" />}</label>
-                <label>Capacity <span className="muted">(optional)</span><input type="number" min="1" step="1" value={eventForm.capacity} onChange={(e) => updateEventForm("capacity", e.target.value)} placeholder="e.g. 250" /></label>
-                {places.length > 0 && <label className="full-span">Existing venue UUID <span className="muted">(optional)</span><input value={places.some((place) => place.id === eventForm.placeId) ? "" : eventForm.placeId} onChange={(e) => updateEventForm("placeId", e.target.value)} placeholder="Paste a known place UUID to override the venue above" autoComplete="off" spellCheck="false" /></label>}
-                {places.length === 0 && !demo && <p className="field-hint full-span">The API cannot list places. Create a venue below, or provide a known place UUID.</p>}
+                <div className="venue-workflow full-span">
+                  <div className="venue-mode-toggle" role="group" aria-label="Choose how to set the event venue">
+                    <button className={`button small ${createNewVenue ? "primary" : "secondary"}`} type="button" aria-pressed={createNewVenue} onClick={() => { setCreateNewVenue(true); updateEventForm("placeId", ""); }}>Create a new venue</button>
+                    <button className={`button small ${!createNewVenue ? "primary" : "secondary"}`} type="button" aria-pressed={!createNewVenue} onClick={() => { setCreateNewVenue(false); if (!eventForm.placeId && places.length) updateEventForm("placeId", places[0].id); }}>Use an existing venue</button>
+                  </div>
+                  {createNewVenue ? <div className="venue-create-fields">
+                    <p className="field-hint">Enter the venue details. It will be created automatically with the event, or create it now to add seats first. If the event save fails, the venue stays selected for retry.</p>
+                    <div className="form-grid two-col">
+                      <label>Venue name<input required maxLength="200" value={placeForm.name} onChange={(e) => updatePlaceForm("name", e.target.value)} placeholder="e.g. Colonial Hall" /></label>
+                      <label>Venue capacity <span className="muted">(optional)</span><input type="number" min="1" step="1" value={placeForm.capacity} onChange={(e) => updatePlaceForm("capacity", e.target.value)} placeholder="e.g. 250" /></label>
+                      <label>Address <span className="muted">(optional)</span><input maxLength="500" value={placeForm.address} onChange={(e) => updatePlaceForm("address", e.target.value)} /></label>
+                      <label>City <span className="muted">(optional)</span><input maxLength="120" value={placeForm.city} onChange={(e) => updatePlaceForm("city", e.target.value)} /></label>
+                    </div>
+                    <button className="button secondary venue-create-now" type="button" onClick={() => createPlace()} disabled={busy === "place" || busy === "event"}>{busy === "place" ? "Creating venue…" : "Create venue now"}</button>
+                  </div> : <div className="form-grid two-col">
+                    {places.length ? <label>Venue<select value={eventForm.placeId} onChange={(e) => updateEventForm("placeId", e.target.value)} required><option value="">Choose a venue</option>{places.map((place) => <option key={place.id} value={place.id}>{place.name}{place.city ? ` · ${place.city}` : ""}</option>)}</select></label> : <label>Existing venue UUID<input value={eventForm.placeId} onChange={(e) => updateEventForm("placeId", e.target.value)} required placeholder="Paste a known place UUID" autoComplete="off" spellCheck="false" /></label>}
+                    {places.length > 0 && <label>Existing venue UUID <span className="muted">(optional)</span><input value={places.some((place) => place.id === eventForm.placeId) ? "" : eventForm.placeId} onChange={(e) => updateEventForm("placeId", e.target.value)} placeholder="Paste a known place UUID" autoComplete="off" spellCheck="false" /></label>}
+                    {!demo && places.length === 0 && <p className="field-hint">The API cannot list existing venues. Create one or enter its UUID.</p>}
+                  </div>}
+                </div>
+                <label>Event capacity <span className="muted">(optional)</span><input type="number" min="1" step="1" value={eventForm.capacity} onChange={(e) => updateEventForm("capacity", e.target.value)} placeholder="e.g. 250" /></label>
                 <label className="full-span">Description<textarea rows="3" maxLength="10000" value={eventForm.description} onChange={(e) => updateEventForm("description", e.target.value)} placeholder="A short description" /></label>
                 <label className="full-span">Image URL<input type="url" maxLength="2000" value={eventForm.imageUrl} onChange={(e) => updateEventForm("imageUrl", e.target.value)} placeholder="https://example.com/image.jpg" /></label>
               </div>
               {typeError && <p className="form-error" role="alert">Could not load event types: {typeError}</p>}
-              <div className="form-actions"><button className="button secondary" type="button" onClick={() => setShowCreateDialog(false)}>Close</button><button className="button primary" type="submit" disabled={busy === "event" || loading}>{busy === "event" ? "Creating…" : "Create draft event"}</button></div>
+              <div className="form-actions"><button className="button secondary" type="button" onClick={() => setShowCreateDialog(false)}>Close</button><button className="button primary" type="submit" disabled={busy === "event" || busy === "place" || loading}>{busy === "event" ? "Creating event…" : "Create draft event"}</button></div>
             </form>
-            <details className="subform-disclosure" open={showPlaceForm} onToggle={(event) => setShowPlaceForm(event.currentTarget.open)}>
-              <summary><span>Create a venue</span><span className="muted">{demo ? "Demo adapter" : "Uses POST /places"}</span></summary>
-              <form className="inline-create-form" onSubmit={createPlace}>
-                <label>Name<input required maxLength="200" value={placeForm.name} onChange={(e) => setPlaceForm((current) => ({ ...current, name: e.target.value }))} /></label>
-                <label>Address<input maxLength="500" value={placeForm.address} onChange={(e) => setPlaceForm((current) => ({ ...current, address: e.target.value }))} /></label>
-                <label>City<input maxLength="120" value={placeForm.city} onChange={(e) => setPlaceForm((current) => ({ ...current, city: e.target.value }))} /></label>
-                <label>Venue capacity<input type="number" min="1" step="1" value={placeForm.capacity} onChange={(e) => setPlaceForm((current) => ({ ...current, capacity: e.target.value }))} /></label>
-                <button className="button secondary" type="submit" disabled={busy === "place"}>{busy === "place" ? "Creating…" : "Create venue"}</button>
-              </form>
-            </details>
           </section>
           {places.length > 0 && <section className="panel seat-panel">
             <div className="panel-heading"><div><h2>Numbered seats</h2><p className="muted">Create seats now or add them to a numbered tier later.</p></div></div>
